@@ -371,61 +371,67 @@ export function useAppData(): UseAppDataReturn {
     let alive = true;
 
     const load = async () => {
-      const cache = readCachedAppData();
-      const fallback = normalizeAppDataShape(cache ?? initialData);
-      const prevTripId = readSelectedTripId();
+  const cache = readCachedAppData();
+  const fallback = cache
+    ? normalizeAppDataShape(cache)
+    : { people: [], trips: [], records: [] };
+  const prevTripId = readSelectedTripId();
 
-      if (!supabase) {
-        if (!alive) return;
-        setData(fallback);
-        setSelectedTripId(resolveSelectedTripId(fallback, prevTripId));
-        writeCachedAppData(fallback);
-        setIsLoaded(true);
-        return;
-      }
+  if (!supabase) {
+    if (!alive) return;
+    setData(fallback);
+    setSelectedTripId(resolveSelectedTripId(fallback, prevTripId));
+    if (cache) {
+      writeCachedAppData(fallback);
+    }
+    setIsLoaded(true);
+    return;
+  }
 
-      try {
-        const [peopleRes, tripsRes, paymentsRes] = await Promise.all([
-          supabase.from("people").select("name").order("name", { ascending: true }),
-          supabase
-            .from("trips")
-            .select("id, name, start_date, end_date, planners, members, priorities, status")
-            .order("start_date", { ascending: false }),
-          supabase
-            .from("payments")
-            .select(
-              "id, trip_id, input_by, paid_by, title, split_type, participants, shares, total_amount, created_at_text",
-            ),
-        ]);
+  try {
+    const [peopleRes, tripsRes, paymentsRes] = await Promise.all([
+      supabase.from("people").select("name").order("name", { ascending: true }),
+      supabase
+        .from("trips")
+        .select("id, name, start_date, end_date, planners, members, priorities, status")
+        .order("start_date", { ascending: false }),
+      supabase
+        .from("payments")
+        .select(
+          "id, trip_id, input_by, paid_by, title, split_type, participants, shares, total_amount, created_at_text",
+        ),
+    ]);
 
-        if (peopleRes.error || tripsRes.error || paymentsRes.error) {
-          throw new Error(
-            peopleRes.error?.message ||
-              tripsRes.error?.message ||
-              paymentsRes.error?.message ||
-              "Supabase read failed",
-          );
-        }
+    if (peopleRes.error || tripsRes.error || paymentsRes.error) {
+      throw new Error(
+        peopleRes.error?.message ||
+          tripsRes.error?.message ||
+          paymentsRes.error?.message ||
+          "Supabase read failed",
+      );
+    }
 
-        const built = buildAppDataFromSupabase(
-          (peopleRes.data ?? []) as PersonRow[],
-          (tripsRes.data ?? []) as TripRow[],
-          (paymentsRes.data ?? []) as PaymentRow[],
-        );
+    const built = buildAppDataFromSupabase(
+      (peopleRes.data ?? []) as PersonRow[],
+      (tripsRes.data ?? []) as TripRow[],
+      (paymentsRes.data ?? []) as PaymentRow[],
+    );
 
-        if (!alive) return;
-        setData(built);
-        setSelectedTripId(resolveSelectedTripId(built, prevTripId));
-        writeCachedAppData(built);
-      } catch {
-        if (!alive) return;
-        setData(fallback);
-        setSelectedTripId(resolveSelectedTripId(fallback, prevTripId));
-        writeCachedAppData(fallback);
-      } finally {
-        if (alive) setIsLoaded(true);
-      }
-    };
+    if (!alive) return;
+    setData(built);
+    setSelectedTripId(resolveSelectedTripId(built, prevTripId));
+    writeCachedAppData(built);
+  } catch {
+    if (!alive) return;
+    setData(fallback);
+    setSelectedTripId(resolveSelectedTripId(fallback, prevTripId));
+    if (cache) {
+      writeCachedAppData(fallback);
+    }
+  } finally {
+    if (alive) setIsLoaded(true);
+  }
+};
 
     void load();
 
