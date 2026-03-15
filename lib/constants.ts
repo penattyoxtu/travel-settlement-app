@@ -2,6 +2,8 @@ import { AppData } from "./types";
 
 export const STORAGE_KEY = "travel-settlement-app-v2";
 export const ADMIN_AUTH_KEY = "travel-settlement-admin-auth";
+export const SELECTED_TRIP_STORAGE_KEY = "travel-settlement-selected-trip-id";
+
 export const EDIT_PASSWORD = "takedakouzi";
 export const DELETE_PASSWORD = "hanada";
 export const ADMIN_PASSWORD = "kaito";

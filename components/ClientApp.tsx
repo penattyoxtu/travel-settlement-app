@@ -1,117 +1,455 @@
 "use client";
 
-import { useEffect, useMemo, useState, type Dispatch, type SetStateAction } from "react";
 import Link from "next/link";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  ADMIN_AUTH_KEY,
   ADMIN_PASSWORD,
   DELETE_PASSWORD,
   EDIT_PASSWORD,
+  SELECTED_TRIP_STORAGE_KEY,
   STORAGE_KEY,
   initialData,
 } from "../lib/constants";
+import { supabase } from "../lib/supabase";
+import {
+  AppData,
+  BalanceRow,
+  ExpenseRecord,
+  SplitType,
+  TransferRow,
+  Trip,
+  TripStatus,
+} from "../lib/types";
 import {
   computeBalances,
   computeEqualShares,
   computeTransfers,
-  csvEscape,
-  downloadTextFile,
   nowString,
   sumShares,
 } from "../lib/utils";
-import { AppData, BalanceRow, ExpenseRecord, SplitType, TransferRow, Trip } from "../lib/types";
-type ReportFormState = {
+
+type UseAppDataReturn = {
+  data: AppData;
+  setData: React.Dispatch<React.SetStateAction<AppData>>;
+  selectedTripId: string;
+  setSelectedTripId: React.Dispatch<React.SetStateAction<string>>;
+  isLoaded: boolean;
+};
+
+type TopPageContentProps = {
+  trips: Trip[];
+  selectedTripId: string;
+  onSelectTrip: (tripId: string) => void;
+};
+
+type SettlementPageContentProps = {
+  data: AppData;
+  selectedTripId: string;
+};
+
+type ReportPageContentProps = {
+  data: AppData;
+  setData: React.Dispatch<React.SetStateAction<AppData>>;
+  selectedTripId: string;
+};
+
+type AdminPageContentProps = {
+  data: AppData;
+  setData: React.Dispatch<React.SetStateAction<AppData>>;
+  selectedTripId: string;
+  setSelectedTripId: React.Dispatch<React.SetStateAction<string>>;
+};
+
+type PaymentRow = {
+  id: string;
+  trip_id: string;
+  input_by: string | null;
+  paid_by: string | null;
+  title: string | null;
+  split_type: SplitType | null;
+  participants: string[] | null;
+  shares: unknown;
+  total_amount: number | null;
+  created_at_text: string | null;
+};
+
+type TripRow = {
+  id: string;
+  name: string;
+  start_date: string | null;
+  end_date: string | null;
+  planners: string[] | null;
+  members: string[] | null;
+  priorities: string[] | null;
+  status: TripStatus | null;
+};
+
+type PersonRow = {
+  name: string;
+};
+
+type ReportForm = {
+  id: string;
   inputBy: string;
   paidBy: string;
   title: string;
   splitType: SplitType;
-  participantMode: "all" | "custom";
   participants: string[];
-  totalAmount: string;
-  customShares: Record<string, string>;
+  totalAmount: number;
+  shares: Record<string, number>;
+  createdAt: string;
 };
 
-function createDefaultReportForm(trip: Trip | null): ReportFormState {
-  const firstMember = trip?.members[0] ?? "";
+type TripBasicForm = {
+  name: string;
+  startDate: string;
+  endDate: string;
+};
+
+function safeArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((v): v is string => typeof v === "string")
+    .map((v) => v.trim())
+    .filter(Boolean);
+}
+
+function uniqueNames(list: string[]) {
+  return Array.from(new Set(list)).sort((a, b) => a.localeCompare(b, "ja"));
+}
+
+function normalizeShares(value: unknown): Record<string, number> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+
+  const result: Record<string, number> = {};
+  for (const [key, raw] of Object.entries(value as Record<string, unknown>)) {
+    const num = typeof raw === "number" ? raw : Number(raw);
+    if (!Number.isNaN(num) && Number.isFinite(num) && num >= 0) {
+      result[key] = num;
+    }
+  }
+  return result;
+}
+
+function sortRecordsDesc(records: ExpenseRecord[]) {
+  return [...records].sort((a, b) => {
+    const aTime = new Date(a.createdAt.replace(" ", "T")).getTime();
+    const bTime = new Date(b.createdAt.replace(" ", "T")).getTime();
+    return bTime - aTime;
+  });
+}
+
+function sanitizeTrip(trip: Trip, allPeople: string[]): Trip {
+  const members = trip.members.filter((name) => allPeople.includes(name));
+  const planners = trip.planners.filter((name) => members.includes(name));
+  const priorityBase = trip.priorities.filter((name) => members.includes(name));
+  const missing = members.filter((name) => !priorityBase.includes(name));
+
   return {
-    inputBy: firstMember,
-    paidBy: firstMember,
-    title: "",
-    splitType: "equal",
-    participantMode: "all",
-    participants: trip?.members ?? [],
-    totalAmount: "",
-    customShares: {},
+    ...trip,
+    members,
+    planners,
+    priorities: [...priorityBase, ...missing],
+    status: trip.status === "終了" ? "終了" : "進行中",
   };
 }
 
-export function useAppData() {
+function sanitizeRecord(record: ExpenseRecord, trips: Trip[]): ExpenseRecord | null {
+  const trip = trips.find((t) => t.id === record.tripId);
+  if (!trip) return null;
+
+  const participants = record.participants.filter((name) => trip.members.includes(name));
+  const shares = Object.fromEntries(
+    Object.entries(normalizeShares(record.shares)).filter(([name]) => trip.members.includes(name)),
+  );
+
+  const normalizedParticipants =
+    participants.length > 0 ? participants : Object.keys(shares).filter((name) => trip.members.includes(name));
+
+  return {
+    ...record,
+    inputBy: trip.members.includes(record.inputBy) ? record.inputBy : trip.members[0] ?? "",
+    paidBy: trip.members.includes(record.paidBy) ? record.paidBy : trip.members[0] ?? "",
+    participants: normalizedParticipants,
+    shares,
+    totalAmount: Number(record.totalAmount ?? 0),
+    createdAt: record.createdAt || nowString(),
+  };
+}
+
+function normalizeAppDataShape(input: AppData): AppData {
+  const basePeople = uniqueNames(input.people);
+  const trips = input.trips.map((trip) => sanitizeTrip(trip, basePeople));
+  const validTripIds = new Set(trips.map((trip) => trip.id));
+
+  const normalizedRecords = sortRecordsDesc(
+    input.records
+      .filter((record) => validTripIds.has(record.tripId))
+      .map((record) => sanitizeRecord(record, trips))
+      .filter((record): record is ExpenseRecord => record !== null),
+  );
+
+  const peopleFromTrips = trips.flatMap((trip) => [
+    ...trip.members,
+    ...trip.planners,
+    ...trip.priorities,
+  ]);
+
+  const peopleFromRecords = normalizedRecords.flatMap((record) => [
+    record.inputBy,
+    record.paidBy,
+    ...record.participants,
+    ...Object.keys(record.shares),
+  ]);
+
+  const people = uniqueNames([...basePeople, ...peopleFromTrips, ...peopleFromRecords]);
+
+  const reSanitizedTrips = trips.map((trip) => sanitizeTrip(trip, people));
+
+  return {
+    people,
+    trips: reSanitizedTrips,
+    records: normalizedRecords,
+  };
+}
+
+function buildAppDataFromSupabase(
+  peopleRows: PersonRow[],
+  tripRows: TripRow[],
+  paymentRows: PaymentRow[],
+): AppData {
+  const people = uniqueNames(
+    peopleRows.map((row) => row.name).filter((name): name is string => Boolean(name)),
+  );
+
+  const trips: Trip[] = tripRows.map((row) => ({
+    id: row.id,
+    name: row.name ?? "",
+    startDate: row.start_date ?? "",
+    endDate: row.end_date ?? "",
+    planners: safeArray(row.planners),
+    members: safeArray(row.members),
+    priorities: safeArray(row.priorities),
+    status: row.status === "終了" ? "終了" : "進行中",
+  }));
+
+  const records: ExpenseRecord[] = paymentRows.map((row) => ({
+    id: row.id,
+    tripId: row.trip_id,
+    inputBy: row.input_by ?? "",
+    paidBy: row.paid_by ?? "",
+    title: row.title ?? "",
+    splitType: row.split_type === "custom" ? "custom" : "equal",
+    participants: safeArray(row.participants),
+    shares: normalizeShares(row.shares),
+    totalAmount: Number(row.total_amount ?? 0),
+    createdAt: row.created_at_text ?? nowString(),
+  }));
+
+  return normalizeAppDataShape({
+    people,
+    trips,
+    records,
+  });
+}
+
+function readCachedAppData(): AppData | null {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return null;
+    return normalizeAppDataShape(JSON.parse(raw) as AppData);
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedAppData(data: AppData) {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+  } catch {
+    //
+  }
+}
+
+function readSelectedTripId() {
+  try {
+    return localStorage.getItem(SELECTED_TRIP_STORAGE_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function writeSelectedTripId(tripId: string) {
+  try {
+    localStorage.setItem(SELECTED_TRIP_STORAGE_KEY, tripId);
+  } catch {
+    //
+  }
+}
+
+function resolveSelectedTripId(data: AppData, previousId: string) {
+  if (data.trips.some((trip) => trip.id === previousId)) return previousId;
+  return data.trips[0]?.id ?? "";
+}
+
+function upsertRecord(records: ExpenseRecord[], nextRecord: ExpenseRecord) {
+  const next = records.some((record) => record.id === nextRecord.id)
+    ? records.map((record) => (record.id === nextRecord.id ? nextRecord : record))
+    : [nextRecord, ...records];
+
+  return sortRecordsDesc(next);
+}
+
+function removeRecord(records: ExpenseRecord[], recordId: string) {
+  return records.filter((record) => record.id !== recordId);
+}
+
+function replaceTrip(trips: Trip[], nextTrip: Trip) {
+  return trips.map((trip) => (trip.id === nextTrip.id ? nextTrip : trip));
+}
+
+function makeEmptyReportForm(trip?: Trip): ReportForm {
+  const defaultMember = trip?.members[0] ?? "";
+  return {
+    id: "",
+    inputBy: defaultMember,
+    paidBy: defaultMember,
+    title: "",
+    splitType: "equal",
+    participants: trip?.members ?? [],
+    totalAmount: 0,
+    shares: {},
+    createdAt: nowString(),
+  };
+}
+
+function makeTripBasicForm(trip?: Trip): TripBasicForm {
+  return {
+    name: trip?.name ?? "",
+    startDate: trip?.startDate ?? "",
+    endDate: trip?.endDate ?? "",
+  };
+}
+
+function tripPeriodText(trip?: Trip) {
+  if (!trip) return "";
+  if (!trip.startDate && !trip.endDate) return "";
+  return `${trip.startDate} 〜 ${trip.endDate}`;
+}
+
+function getErrorDetail(error: unknown) {
+  if (error instanceof Error) {
+    return error.message;
+  }
+
+  if (typeof error === "object" && error !== null) {
+    const maybeMessage = (error as { message?: unknown }).message;
+    if (typeof maybeMessage === "string" && maybeMessage.trim()) {
+      return maybeMessage;
+    }
+
+    try {
+      return JSON.stringify(error);
+    } catch {
+      return "不明なエラー";
+    }
+  }
+
+  if (typeof error === "string" && error.trim()) {
+    return error;
+  }
+
+  return "不明なエラー";
+}
+
+export function useAppData(): UseAppDataReturn {
   const [data, setData] = useState<AppData>(initialData);
-  const [selectedTripId, setSelectedTripId] = useState<string>(initialData.trips[0]?.id ?? "");
+  const [selectedTripId, setSelectedTripId] = useState("");
   const [isLoaded, setIsLoaded] = useState(false);
 
   useEffect(() => {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      try {
-        const parsed = JSON.parse(raw) as AppData;
-        setData(parsed);
-        if (parsed.trips.length > 0) {
-          setSelectedTripId(parsed.trips[0].id);
-        }
-      } catch {
-        setData(initialData);
+    let alive = true;
+
+    const load = async () => {
+      const cache = readCachedAppData();
+      const fallback = normalizeAppDataShape(cache ?? initialData);
+      const prevTripId = readSelectedTripId();
+
+      if (!supabase) {
+        if (!alive) return;
+        setData(fallback);
+        setSelectedTripId(resolveSelectedTripId(fallback, prevTripId));
+        writeCachedAppData(fallback);
+        setIsLoaded(true);
+        return;
       }
-    }
-    setIsLoaded(true);
+
+      try {
+        const [peopleRes, tripsRes, paymentsRes] = await Promise.all([
+          supabase.from("people").select("name").order("name", { ascending: true }),
+          supabase
+            .from("trips")
+            .select("id, name, start_date, end_date, planners, members, priorities, status")
+            .order("start_date", { ascending: false }),
+          supabase
+            .from("payments")
+            .select(
+              "id, trip_id, input_by, paid_by, title, split_type, participants, shares, total_amount, created_at_text",
+            ),
+        ]);
+
+        if (peopleRes.error || tripsRes.error || paymentsRes.error) {
+          throw new Error(
+            peopleRes.error?.message ||
+              tripsRes.error?.message ||
+              paymentsRes.error?.message ||
+              "Supabase read failed",
+          );
+        }
+
+        const built = buildAppDataFromSupabase(
+          (peopleRes.data ?? []) as PersonRow[],
+          (tripsRes.data ?? []) as TripRow[],
+          (paymentsRes.data ?? []) as PaymentRow[],
+        );
+
+        if (!alive) return;
+        setData(built);
+        setSelectedTripId(resolveSelectedTripId(built, prevTripId));
+        writeCachedAppData(built);
+      } catch {
+        if (!alive) return;
+        setData(fallback);
+        setSelectedTripId(resolveSelectedTripId(fallback, prevTripId));
+        writeCachedAppData(fallback);
+      } finally {
+        if (alive) setIsLoaded(true);
+      }
+    };
+
+    void load();
+
+    return () => {
+      alive = false;
+    };
   }, []);
 
   useEffect(() => {
     if (!isLoaded) return;
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+    writeCachedAppData(normalizeAppDataShape(data));
   }, [data, isLoaded]);
 
-  const selectedTrip = useMemo(() => {
-    return data.trips.find((trip) => trip.id === selectedTripId) ?? data.trips[0] ?? null;
-  }, [data.trips, selectedTripId]);
-
-  const tripRecords = useMemo(() => {
-    if (!selectedTrip) return [];
-    return data.records
-      .filter((record) => record.tripId === selectedTrip.id)
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  }, [data.records, selectedTrip]);
-
-  const balances = useMemo<BalanceRow[]>(() => {
-    if (!selectedTrip) return [];
-    return computeBalances(selectedTrip, tripRecords);
-  }, [selectedTrip, tripRecords]);
-
-  const transfers = useMemo<TransferRow[]>(() => {
-    if (!selectedTrip) return [];
-    return computeTransfers(selectedTrip, balances);
-  }, [selectedTrip, balances]);
-
-  const setAdminAuthenticated = (value: boolean) => {
-    localStorage.setItem(ADMIN_AUTH_KEY, value ? "true" : "false");
-  };
-
-  const isAdminAuthenticated = () => {
-    return localStorage.getItem(ADMIN_AUTH_KEY) === "true";
-  };
+  useEffect(() => {
+    if (!isLoaded) return;
+    writeSelectedTripId(selectedTripId);
+  }, [selectedTripId, isLoaded]);
 
   return {
     data,
     setData,
-    selectedTrip,
     selectedTripId,
     setSelectedTripId,
-    tripRecords,
-    balances,
-    transfers,
     isLoaded,
-    isAdminAuthenticated,
-    setAdminAuthenticated,
   };
 }
 
@@ -119,441 +457,366 @@ export function TopPageContent({
   trips,
   selectedTripId,
   onSelectTrip,
-}: {
-  trips: Trip[];
-  selectedTripId: string;
-  onSelectTrip: (tripId: string) => void;
-}) {
+}: TopPageContentProps) {
   return (
-    <section className="space-y-6">
-      <div className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
-        <div className="text-sm leading-6 text-slate-600">
-          旅行ごとの立替や割り勘を記録して、
-          <br />
-          今だれがだれにいくら払うべきかを分かりやすく確認できます。
-        </div>
-      </div>
+    <div className="space-y-4">
+      <section className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
+        <div className="mb-3 text-sm font-semibold text-slate-900">旅行を選択</div>
 
-      <div className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
-        <div className="text-sm font-semibold text-slate-900">旅行を選ぶ</div>
-        <div className="mt-3 space-y-2">
-          {trips.map((trip) => (
-            <button
-              key={trip.id}
-              onClick={() => onSelectTrip(trip.id)}
-              className={`w-full rounded-2xl px-4 py-3 text-left text-sm transition ${
-                selectedTripId === trip.id
-                  ? "bg-lime-100 text-lime-900 ring-1 ring-lime-300"
-                  : "bg-slate-50 text-slate-700 ring-1 ring-slate-200 hover:bg-slate-100"
-              }`}
-            >
-              <div className="font-semibold">{trip.name}</div>
-              <div className="mt-1 text-xs opacity-80">
-                {trip.startDate} 〜 {trip.endDate}
-              </div>
-            </button>
-          ))}
-        </div>
-      </div>
-
-      <div className="grid gap-4">
-        <Link
-          href="/report"
-          className="rounded-3xl bg-white px-5 py-4 text-left shadow-sm ring-1 ring-slate-200 transition hover:bg-slate-50"
-        >
-          <div className="text-lg font-semibold text-slate-900">清算を報告する</div>
-          <div className="mt-1 text-sm text-slate-600">
-            支払者・対象者・金額を入力して記録します
-          </div>
-        </Link>
-
-        <Link
-          href={`/trips/${selectedTripId}`}
-          className="rounded-3xl bg-white px-5 py-4 text-left shadow-sm ring-1 ring-slate-200 transition hover:bg-slate-50"
-        >
-          <div className="text-lg font-semibold text-slate-900">現在の清算を確認する</div>
-          <div className="mt-1 text-sm text-slate-600">
-            参加者ごとの収支や、最終送金案を確認します
-          </div>
-        </Link>
-
-        <Link
-          href="/admin/enter"
-          className="rounded-3xl bg-white px-5 py-4 text-left shadow-sm ring-1 ring-slate-200 transition hover:bg-slate-50"
-        >
-          <div className="text-lg font-semibold text-slate-900">管理画面</div>
-          <div className="mt-1 text-sm text-slate-600">
-            旅行作成、参加メンバー、優先順位、計画者を設定します
-          </div>
-        </Link>
-      </div>
-    </section>
-  );
-}
-
-export function TripDetailContent({
-  trip,
-  records,
-  balances,
-  transfers,
-  onExportSplitCsv,
-  onDeleteRecord,
-}: {
-  trip: Trip;
-  records: ExpenseRecord[];
-  balances: BalanceRow[];
-  transfers: TransferRow[];
-  onExportSplitCsv: () => void;
-  onDeleteRecord: (recordId: string) => void;
-}) {
-  return (
-    <section className="space-y-4">
-      <div className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
-        <div className="flex items-center justify-between gap-3">
-          <h2 className="text-lg font-semibold text-slate-900">参加者ごとの現在収支</h2>
-          <button
-            onClick={onExportSplitCsv}
-            className="rounded-2xl bg-lime-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-lime-700"
-          >
-            CSV分割出力
-          </button>
-        </div>
-
-        <div className="mt-4 space-y-3">
-          {balances.map((person) => (
-            <Link
-              key={person.name}
-              href={`/trips/${trip.id}/people/${encodeURIComponent(person.name)}`}
-              className="block rounded-2xl bg-slate-50 px-4 py-3 transition hover:bg-slate-100"
-            >
-              <div className="flex items-center justify-between">
-                <div>
-                  <div className="text-sm font-semibold text-slate-900">{person.name}</div>
-                  <div className="mt-1 text-xs text-slate-500">
-                    厳密値 {person.exact.toFixed(3)}円
-                  </div>
-                </div>
-
-                <div
-                  className={`text-sm font-bold ${
-                    person.rounded >= 0 ? "text-lime-700" : "text-rose-600"
-                  }`}
-                >
-                  {person.rounded >= 0 ? "受取 " : "支払 "}
-                  {person.rounded >= 0 ? "+" : ""}
-                  {person.rounded.toLocaleString()}円
-                </div>
-              </div>
-            </Link>
-          ))}
-        </div>
-      </div>
-
-      <div className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
-        <h2 className="text-lg font-semibold text-slate-900">最終送金案</h2>
-        <p className="mt-2 text-sm leading-6 text-slate-600">
-          送金回数をなるべく少なくし、同条件では計画者・優先順位を反映した案です。
-        </p>
-
-        <div className="mt-4 space-y-3">
-          {transfers.length === 0 && (
-            <div className="rounded-2xl bg-slate-50 px-4 py-3 text-sm text-slate-600">
-              送金は不要です。
-            </div>
-          )}
-
-          {transfers.map((transfer, index) => (
-            <div
-              key={`${transfer.from}-${transfer.to}-${index}`}
-              className="rounded-2xl bg-slate-50 px-4 py-3"
-            >
-              <div className="text-sm font-semibold text-slate-900">
-                {transfer.from} → {transfer.to}
-              </div>
-              <div className="mt-1 text-sm text-slate-600">
-                {transfer.amount.toLocaleString()}円を振り込む
-              </div>
-            </div>
-          ))}
-        </div>
-      </div>
-
-      <div className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
-        <h2 className="text-lg font-semibold text-slate-900">履歴</h2>
-        <div className="mt-4 space-y-3">
-          {records.length === 0 && (
-            <div className="rounded-2xl bg-slate-50 px-4 py-3 text-sm text-slate-600">
-              履歴はまだありません。
-            </div>
-          )}
-
-          {records.map((record) => (
-            <div key={record.id} className="rounded-2xl bg-slate-50 px-4 py-4">
-              <div className="flex items-start justify-between gap-3">
-                <div>
-                  <div className="text-sm font-semibold text-slate-900">{record.title}</div>
-                  <div className="mt-1 text-xs text-slate-500">{record.createdAt}</div>
-                </div>
-
-                <span className="rounded-full bg-white px-3 py-1 text-xs font-medium text-slate-700 ring-1 ring-slate-200">
-                  {record.splitType === "equal" ? "割り勘" : "個別"}
-                </span>
-              </div>
-
-              <div className="mt-3 space-y-1 text-sm text-slate-600">
-                <p>入力者: {record.inputBy}</p>
-                <p>支払者: {record.paidBy}</p>
-                <p>対象者: {record.participants.join("、")}</p>
-                <p>合計金額: {record.totalAmount.toLocaleString()}円</p>
-              </div>
-
-              <div className="mt-4 grid grid-cols-2 gap-2">
-                <Link
-                  href={`/report?editId=${record.id}`}
-                  className="rounded-2xl bg-white px-4 py-3 text-center text-sm font-semibold text-slate-900 ring-1 ring-slate-200 transition hover:bg-slate-100"
-                >
-                  編集
-                </Link>
-                <button
-                  onClick={() => onDeleteRecord(record.id)}
-                  className="rounded-2xl bg-white px-4 py-3 text-sm font-semibold text-rose-600 ring-1 ring-slate-200 transition hover:bg-rose-50"
-                >
-                  削除
-                </button>
-              </div>
-
-              <div className="mt-3 rounded-2xl bg-white px-4 py-3 ring-1 ring-slate-200">
-                <div className="text-xs font-medium text-slate-500">負担明細</div>
-                <div className="mt-2 space-y-1 text-sm text-slate-600">
-                  {Object.entries(record.shares).map(([name, amount]) => (
-                    <div key={name} className="flex justify-between gap-3">
-                      <span>{name}</span>
-                      <span>{amount.toLocaleString()}円</span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            </div>
-          ))}
-        </div>
-      </div>
-
-      <div className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
-        <h2 className="text-lg font-semibold text-slate-900">計算確認</h2>
-        <div className="mt-3 space-y-2 text-sm text-slate-600">
-          <p>
-            全履歴合計: {records.reduce((sum, record) => sum + record.totalAmount, 0).toLocaleString()}円
-          </p>
-          <p>収支合計: {balances.reduce((sum, row) => sum + row.exact, 0).toFixed(3)}円</p>
-          <p>丸め後収支合計: {balances.reduce((sum, row) => sum + row.rounded, 0)}円</p>
-          <p>
-            送金案合計: {transfers.reduce((sum, row) => sum + row.amount, 0).toLocaleString()}円
-          </p>
-        </div>
-      </div>
-    </section>
-  );
-}
-
-export function PersonDetailContent({
-  personName,
-  balance,
-  records,
-}: {
-  personName: string;
-  balance?: BalanceRow;
-  records: ExpenseRecord[];
-}) {
-  const relatedRecords = records.filter(
-    (record) => record.paidBy === personName || record.participants.includes(personName)
-  );
-
-  return (
-    <section className="space-y-4">
-      <div className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
-        <h2 className="text-lg font-semibold text-slate-900">{personName} の詳細</h2>
-        <div className="mt-4 space-y-2 text-sm text-slate-600">
-          <p>厳密差額: {balance?.exact.toFixed(3) ?? "0.000"}円</p>
-          <p>最終差額: {balance?.rounded ?? 0}円</p>
-        </div>
-      </div>
-
-      <div className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
-        <h2 className="text-lg font-semibold text-slate-900">関連履歴</h2>
-        <div className="mt-4 space-y-3">
-          {relatedRecords.length === 0 && (
-            <div className="rounded-2xl bg-slate-50 px-4 py-3 text-sm text-slate-600">
-              関連履歴はありません。
-            </div>
-          )}
-
-          {relatedRecords.map((record) => {
-            const ownShare = record.shares[personName] ?? 0;
-            const isPayer = record.paidBy === personName;
+        <div className="space-y-3">
+          {trips.map((trip) => {
+            const selected = trip.id === selectedTripId;
             return (
-              <div key={record.id} className="rounded-2xl bg-slate-50 px-4 py-4">
-                <div className="text-sm font-semibold text-slate-900">{record.title}</div>
-                <div className="mt-1 text-xs text-slate-500">{record.createdAt}</div>
-                <div className="mt-3 space-y-1 text-sm text-slate-600">
-                  <p>支払者: {record.paidBy}</p>
-                  <p>自分の負担額: {ownShare.toLocaleString()}円</p>
-                  <p>立替: {isPayer ? "あり" : "なし"}</p>
-                  <p>対象者: {record.participants.join("、")}</p>
+              <button
+                key={trip.id}
+                type="button"
+                onClick={() => onSelectTrip(trip.id)}
+                className={`w-full rounded-2xl border p-4 text-left transition ${
+                  selected
+                    ? "border-lime-500 bg-lime-50"
+                    : "border-slate-200 bg-white hover:bg-slate-50"
+                }`}
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <div className="font-semibold text-slate-900">{trip.name}</div>
+                    <div className="mt-1 text-sm text-slate-600">{tripPeriodText(trip)}</div>
+                    <div className="mt-1 text-xs text-slate-500">
+                      メンバー: {trip.members.join("、")}
+                    </div>
+                  </div>
+                  <span
+                    className={`rounded-full px-3 py-1 text-xs font-medium ${
+                      trip.status === "進行中"
+                        ? "bg-emerald-100 text-emerald-700"
+                        : "bg-slate-100 text-slate-600"
+                    }`}
+                  >
+                    {trip.status}
+                  </span>
                 </div>
-              </div>
+              </button>
             );
           })}
         </div>
+      </section>
+
+      <section className="grid grid-cols-1 gap-3">
+        <Link
+          href="/settlement"
+          className="rounded-2xl bg-slate-900 px-4 py-4 text-center font-semibold text-white"
+        >
+          清算を見る
+        </Link>
+        <Link
+          href="/report"
+          className="rounded-2xl bg-lime-500 px-4 py-4 text-center font-semibold text-white"
+        >
+          支払いを登録する
+        </Link>
+        <Link
+          href="/admin"
+          className="rounded-2xl bg-white px-4 py-4 text-center font-semibold text-slate-900 ring-1 ring-slate-200"
+        >
+          管理画面
+        </Link>
+      </section>
+    </div>
+  );
+}
+
+export function SettlementPageContent({
+  data,
+  selectedTripId,
+}: SettlementPageContentProps) {
+  const selectedTrip = data.trips.find((trip) => trip.id === selectedTripId);
+
+  if (!selectedTrip) {
+    return (
+      <div className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
+        旅行が見つかりません。
       </div>
-    </section>
+    );
+  }
+
+  const records = sortRecordsDesc(data.records.filter((record) => record.tripId === selectedTrip.id));
+  const balances: BalanceRow[] = computeBalances(selectedTrip, records);
+  const transfers: TransferRow[] = computeTransfers(selectedTrip, balances);
+
+  return (
+    <div className="space-y-4">
+      <section className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
+        <div className="mb-3 text-lg font-bold text-slate-900">残高</div>
+        <div className="space-y-2">
+          {balances.map((row) => (
+            <div
+              key={row.name}
+              className="flex items-center justify-between rounded-2xl bg-slate-50 px-4 py-3"
+            >
+              <div className="font-medium text-slate-900">{row.name}</div>
+              <div
+                className={`font-bold ${
+                  row.rounded >= 0 ? "text-emerald-700" : "text-rose-700"
+                }`}
+              >
+                {row.rounded >= 0 ? "+" : ""}
+                {row.rounded}円
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      <section className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
+        <div className="mb-3 text-lg font-bold text-slate-900">清算方法</div>
+        {transfers.length === 0 ? (
+          <div className="text-sm text-slate-600">清算はありません。</div>
+        ) : (
+          <div className="space-y-2">
+            {transfers.map((row, index) => (
+              <div
+                key={`${row.from}-${row.to}-${index}`}
+                className="rounded-2xl bg-lime-50 px-4 py-3 text-sm text-slate-800"
+              >
+                <span className="font-semibold">{row.from}</span> →{" "}
+                <span className="font-semibold">{row.to}</span> に{" "}
+                <span className="font-bold">{row.amount}円</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      <section className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
+        <div className="mb-3 text-lg font-bold text-slate-900">支払い履歴</div>
+        <div className="space-y-3">
+          {records.map((record) => (
+            <div key={record.id} className="rounded-2xl border border-slate-200 p-4">
+              <div className="font-semibold text-slate-900">{record.title}</div>
+              <div className="mt-1 text-sm text-slate-600">
+                支払者: {record.paidBy} / 入力者: {record.inputBy}
+              </div>
+              <div className="mt-1 text-sm text-slate-600">
+                合計: {record.totalAmount}円 / 作成日時: {record.createdAt}
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
+    </div>
   );
 }
 
 export function ReportPageContent({
   data,
   setData,
-  selectedTrip,
-  editId,
-}: {
-  data: AppData;
-  setData: React.Dispatch<React.SetStateAction<AppData>>;
-  selectedTrip: Trip;
-  editId?: string | null;
-}) {
-  const [form, setForm] = useState<ReportFormState>(createDefaultReportForm(selectedTrip));
-  const [editingRecordId, setEditingRecordId] = useState<string | null>(null);
+  selectedTripId,
+}: ReportPageContentProps) {
+  const selectedTrip = useMemo(
+    () => data.trips.find((trip) => trip.id === selectedTripId),
+    [data.trips, selectedTripId],
+  );
+
+  const [form, setForm] = useState<ReportForm>(() => makeEmptyReportForm(selectedTrip));
+  const [editingId, setEditingId] = useState("");
+  const [message, setMessage] = useState("");
+  const [errorMessage, setErrorMessage] = useState("");
 
   useEffect(() => {
-    setForm(createDefaultReportForm(selectedTrip));
-    setEditingRecordId(null);
-  }, [selectedTrip.id]);
+    setForm(makeEmptyReportForm(selectedTrip));
+    setEditingId("");
+    setMessage("");
+    setErrorMessage("");
+  }, [selectedTripId, selectedTrip]);
 
-  useEffect(() => {
-    if (!editId) return;
-    const target = data.records.find((record) => record.id === editId);
-    if (!target) return;
+  if (!selectedTrip) {
+    return (
+      <div className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
+        旅行が見つかりません。
+      </div>
+    );
+  }
 
-    const password = prompt("編集用パスワードを入力してください。");
+  const tripRecords = sortRecordsDesc(
+    data.records.filter((record) => record.tripId === selectedTrip.id),
+  );
+
+  const activeParticipants = form.participants;
+  const computedEqualShares = computeEqualShares(form.totalAmount, activeParticipants);
+  const currentShares = form.splitType === "equal" ? computedEqualShares : form.shares;
+  const customShareTotal = sumShares(currentShares);
+
+  const validateForm = () => {
+    if (!form.inputBy) return "入力者を選択してください。";
+    if (!form.paidBy) return "支払者を選択してください。";
+    if (!form.title.trim()) return "項目名を入力してください。";
+    if (form.totalAmount <= 0) return "合計金額を入力してください。";
+    if (form.participants.length === 0) return "参加者を1人以上選択してください。";
+    if (form.splitType === "custom") {
+      if (Math.abs(customShareTotal - form.totalAmount) > 0.01) {
+        return "個別負担額の合計を合計金額と一致させてください。";
+      }
+    }
+    return "";
+  };
+
+  const resetForm = () => {
+    setForm(makeEmptyReportForm(selectedTrip));
+    setEditingId("");
+  };
+
+  const handleToggleParticipant = (member: string) => {
+    setForm((prev) => {
+      const exists = prev.participants.includes(member);
+      const nextParticipants = exists
+        ? prev.participants.filter((name) => name !== member)
+        : [...prev.participants, member];
+
+      const nextShares = { ...prev.shares };
+      if (!exists && nextShares[member] == null) nextShares[member] = 0;
+      if (exists) delete nextShares[member];
+
+      return {
+        ...prev,
+        participants: nextParticipants,
+        shares: nextShares,
+      };
+    });
+  };
+
+  const startEdit = (record: ExpenseRecord) => {
+    const password = window.prompt("編集パスワードを入力してください");
     if (password !== EDIT_PASSWORD) {
-      alert("パスワードが違います。");
+      window.alert("パスワードが違います。");
       return;
     }
 
-    setEditingRecordId(target.id);
+    setEditingId(record.id);
     setForm({
-      inputBy: target.inputBy,
-      paidBy: target.paidBy,
-      title: target.title,
-      splitType: target.splitType,
-      participantMode:
-        target.participants.length === selectedTrip.members.length ? "all" : "custom",
-      participants: target.participants,
-      totalAmount: String(target.totalAmount),
-      customShares: Object.fromEntries(
-        Object.entries(target.shares).map(([k, v]) => [k, String(v)])
-      ),
+      id: record.id,
+      inputBy: record.inputBy,
+      paidBy: record.paidBy,
+      title: record.title,
+      splitType: record.splitType,
+      participants: record.participants,
+      totalAmount: record.totalAmount,
+      shares: record.shares,
+      createdAt: record.createdAt,
     });
-  }, [editId, data.records, selectedTrip.members.length]);
-
-  const activeParticipants =
-    form.participantMode === "all" ? selectedTrip.members : form.participants;
-
-  const customShareTotal = Object.values(form.customShares).reduce((sum, raw) => {
-    const n = Number(raw || 0);
-    return sum + (Number.isFinite(n) ? n : 0);
-  }, 0);
-
-  const toggleParticipant = (name: string) => {
-    setForm((prev) => ({
-      ...prev,
-      participants: prev.participants.includes(name)
-        ? prev.participants.filter((item) => item !== name)
-        : [...prev.participants, name],
-    }));
+    setMessage("");
+    setErrorMessage("");
   };
 
-  const reset = () => {
-    setForm(createDefaultReportForm(selectedTrip));
-    setEditingRecordId(null);
+  const deleteRecordWithPassword = async (recordId: string) => {
+    const password = window.prompt("削除パスワードを入力してください");
+    if (password !== DELETE_PASSWORD) {
+      window.alert("パスワードが違います。");
+      return;
+    }
+
+    try {
+      if (supabase) {
+        const { error } = await supabase.from("payments").delete().eq("id", recordId);
+        if (error) throw error;
+      }
+
+      setData((prev) =>
+        normalizeAppDataShape({
+          ...prev,
+          records: removeRecord(prev.records, recordId),
+        }),
+      );
+
+      setMessage("削除しました。");
+      setErrorMessage("");
+
+      if (editingId === recordId) {
+        resetForm();
+      }
+    } catch (error) {
+  const detail = getErrorDetail(error);
+  console.error("支払い削除エラー:", error);
+  setErrorMessage(`削除に失敗しました。詳細: ${detail}`);
+  setMessage("");
+}
   };
 
-  const save = () => {
-    if (!form.inputBy) return alert("入力者を選んでください。");
-    if (!form.paidBy) return alert("支払者を選んでください。");
-    if (!form.title.trim()) return alert("清算内容を入力してください。");
-    if (activeParticipants.length === 0) return alert("対象者を1人以上選んでください。");
-    if (!activeParticipants.includes(form.paidBy)) {
-      return alert("支払者は対象者に含めてください。");
+  const save = async () => {
+    setMessage("");
+    setErrorMessage("");
+
+    const validationError = validateForm();
+    if (validationError) {
+      setErrorMessage(validationError);
+      return;
     }
 
-    let shares: Record<string, number> = {};
-    let totalAmount = 0;
-
-    if (form.splitType === "equal") {
-      const total = Number(form.totalAmount);
-      if (!Number.isFinite(total) || total <= 0) {
-        return alert("支払総額を正しく入力してください。");
-      }
-      shares = computeEqualShares(total, activeParticipants);
-      totalAmount = Number(sumShares(shares).toFixed(3));
-    } else {
-      shares = {};
-      for (const name of activeParticipants) {
-        const amount = Number(form.customShares[name] || 0);
-        if (!Number.isFinite(amount) || amount < 0) {
-          return alert(`${name} の金額を正しく入力してください。`);
-        }
-        shares[name] = Number(amount.toFixed(3));
-      }
-      totalAmount = Number(sumShares(shares).toFixed(3));
-      if (totalAmount <= 0) return alert("個別金額の合計が0円です。");
-      const ok = confirm(`個別金額の合計は ${totalAmount.toLocaleString()}円 です。登録しますか？`);
-      if (!ok) return;
-    }
-
-    const record: ExpenseRecord = {
-      id: editingRecordId ?? `record-${Date.now()}`,
+    const nextRecord: ExpenseRecord = {
+      id: editingId || crypto.randomUUID(),
       tripId: selectedTrip.id,
       inputBy: form.inputBy,
       paidBy: form.paidBy,
       title: form.title.trim(),
       splitType: form.splitType,
-      participants: [...activeParticipants],
-      shares,
-      totalAmount,
-      createdAt: nowString(),
+      participants: form.participants,
+      shares: currentShares,
+      totalAmount: form.totalAmount,
+      createdAt: form.createdAt || nowString(),
     };
 
-    setData((prev) => {
-      const withoutOld = editingRecordId
-        ? prev.records.filter((item) => item.id !== editingRecordId)
-        : prev.records;
+    const payload = {
+      id: nextRecord.id,
+      trip_id: nextRecord.tripId,
+      input_by: nextRecord.inputBy,
+      paid_by: nextRecord.paidBy,
+      title: nextRecord.title,
+      split_type: nextRecord.splitType,
+      participants: nextRecord.participants,
+      shares: nextRecord.shares,
+      total_amount: nextRecord.totalAmount,
+      created_at_text: nextRecord.createdAt,
+    };
 
-      return {
-        ...prev,
-        records: [...withoutOld, record],
-      };
-    });
+    try {
+      if (supabase) {
+        const { error } = await supabase.from("payments").upsert(payload);
+        if (error) throw error;
+      }
 
-    alert(editingRecordId ? "編集を保存しました。" : "清算記録を保存しました。");
-    reset();
+      setData((prev) =>
+        normalizeAppDataShape({
+          ...prev,
+          records: upsertRecord(prev.records, nextRecord),
+        }),
+      );
+
+      setMessage(editingId ? "更新しました。" : "保存しました。");
+      setErrorMessage("");
+      resetForm();
+    } catch (error) {
+  const detail = getErrorDetail(error);
+  console.error("支払い保存エラー:", error);
+  setErrorMessage(`保存に失敗しました。詳細: ${detail}`);
+  setMessage("");
+}
   };
 
   return (
-    <section className="space-y-4">
-      <div className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
-        <h2 className="text-lg font-semibold text-slate-900">
-          {editingRecordId ? "清算記録を編集" : "清算を報告する"}
-        </h2>
+    <div className="space-y-4">
+      <section className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
+        <div className="mb-4 text-lg font-bold text-slate-900">
+          {editingId ? "支払い編集" : "支払い登録"}
+        </div>
 
-        <div className="mt-4 space-y-4">
+        <div className="space-y-4">
           <div>
-            <label className="mb-2 block text-sm font-medium text-slate-700">だれが入力するか</label>
+            <div className="mb-1 text-sm font-medium text-slate-700">入力者</div>
             <select
               value={form.inputBy}
               onChange={(e) => setForm((prev) => ({ ...prev, inputBy: e.target.value }))}
-              className="w-full rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm outline-none"
+              className="w-full rounded-2xl border border-slate-300 px-4 py-3"
             >
+              <option value="">選択してください</option>
               {selectedTrip.members.map((member) => (
                 <option key={member} value={member}>
                   {member}
@@ -563,12 +826,13 @@ export function ReportPageContent({
           </div>
 
           <div>
-            <label className="mb-2 block text-sm font-medium text-slate-700">支払者</label>
+            <div className="mb-1 text-sm font-medium text-slate-700">支払者</div>
             <select
               value={form.paidBy}
               onChange={(e) => setForm((prev) => ({ ...prev, paidBy: e.target.value }))}
-              className="w-full rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm outline-none"
+              className="w-full rounded-2xl border border-slate-300 px-4 py-3"
             >
+              <option value="">選択してください</option>
               {selectedTrip.members.map((member) => (
                 <option key={member} value={member}>
                   {member}
@@ -578,606 +842,697 @@ export function ReportPageContent({
           </div>
 
           <div>
-            <label className="mb-2 block text-sm font-medium text-slate-700">清算内容</label>
+            <div className="mb-1 text-sm font-medium text-slate-700">項目名</div>
             <input
               value={form.title}
               onChange={(e) => setForm((prev) => ({ ...prev, title: e.target.value }))}
+              className="w-full rounded-2xl border border-slate-300 px-4 py-3"
               placeholder="例: 夜ごはん代"
-              className="w-full rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm outline-none"
             />
           </div>
 
           <div>
-            <label className="mb-2 block text-sm font-medium text-slate-700">対象者</label>
+            <div className="mb-1 text-sm font-medium text-slate-700">合計金額</div>
+            <input
+              type="number"
+              value={form.totalAmount || ""}
+              onChange={(e) =>
+                setForm((prev) => ({
+                  ...prev,
+                  totalAmount: Number(e.target.value || 0),
+                }))
+              }
+              className="w-full rounded-2xl border border-slate-300 px-4 py-3"
+              placeholder="0"
+            />
+          </div>
+
+          <div>
+            <div className="mb-2 text-sm font-medium text-slate-700">割り勘方法</div>
             <div className="grid grid-cols-2 gap-2">
               <button
-                onClick={() =>
-                  setForm((prev) => ({
-                    ...prev,
-                    participantMode: "all",
-                    participants: selectedTrip.members,
-                  }))
-                }
-                className={`rounded-2xl px-4 py-3 text-sm font-semibold ${
-                  form.participantMode === "all"
-                    ? "bg-lime-600 text-white"
-                    : "bg-white text-slate-900 ring-1 ring-slate-200"
+                type="button"
+                onClick={() => setForm((prev) => ({ ...prev, splitType: "equal" }))}
+                className={`rounded-2xl px-4 py-3 font-medium ${
+                  form.splitType === "equal"
+                    ? "bg-lime-500 text-white"
+                    : "bg-slate-100 text-slate-700"
                 }`}
               >
-                全員
+                均等
               </button>
               <button
-                onClick={() =>
-                  setForm((prev) => ({
-                    ...prev,
-                    participantMode: "custom",
-                    participants:
-                      prev.participants.length > 0
-                        ? prev.participants
-                        : [prev.paidBy || selectedTrip.members[0] || ""],
-                  }))
-                }
-                className={`rounded-2xl px-4 py-3 text-sm font-semibold ${
-                  form.participantMode === "custom"
-                    ? "bg-lime-600 text-white"
-                    : "bg-white text-slate-900 ring-1 ring-slate-200"
+                type="button"
+                onClick={() => setForm((prev) => ({ ...prev, splitType: "custom" }))}
+                className={`rounded-2xl px-4 py-3 font-medium ${
+                  form.splitType === "custom"
+                    ? "bg-lime-500 text-white"
+                    : "bg-slate-100 text-slate-700"
                 }`}
               >
                 個別
               </button>
             </div>
-
-            {form.participantMode === "custom" && (
-              <div className="mt-3 grid grid-cols-2 gap-2">
-                {selectedTrip.members.map((member) => (
-                  <label
-                    key={member}
-                    className="flex items-center gap-2 rounded-2xl bg-slate-50 px-3 py-3 text-sm"
-                  >
-                    <input
-                      type="checkbox"
-                      checked={form.participants.includes(member)}
-                      onChange={() => toggleParticipant(member)}
-                    />
-                    <span>{member}</span>
-                  </label>
-                ))}
-              </div>
-            )}
           </div>
 
           <div>
-            <label className="mb-2 block text-sm font-medium text-slate-700">清算方法</label>
+            <div className="mb-2 text-sm font-medium text-slate-700">参加者</div>
             <div className="grid grid-cols-2 gap-2">
-              <button
-                onClick={() => setForm((prev) => ({ ...prev, splitType: "equal" }))}
-                className={`rounded-2xl px-4 py-3 text-sm font-semibold ${
-                  form.splitType === "equal"
-                    ? "bg-lime-600 text-white"
-                    : "bg-white text-slate-900 ring-1 ring-slate-200"
-                }`}
-              >
-                割り勘
-              </button>
-              <button
-                onClick={() => setForm((prev) => ({ ...prev, splitType: "custom" }))}
-                className={`rounded-2xl px-4 py-3 text-sm font-semibold ${
-                  form.splitType === "custom"
-                    ? "bg-lime-600 text-white"
-                    : "bg-white text-slate-900 ring-1 ring-slate-200"
-                }`}
-              >
-                個別入力
-              </button>
+              {selectedTrip.members.map((member) => {
+                const active = form.participants.includes(member);
+                return (
+                  <button
+                    key={member}
+                    type="button"
+                    onClick={() => handleToggleParticipant(member)}
+                    className={`rounded-2xl px-4 py-3 text-sm font-medium ${
+                      active ? "bg-slate-900 text-white" : "bg-slate-100 text-slate-700"
+                    }`}
+                  >
+                    {member}
+                  </button>
+                );
+              })}
             </div>
           </div>
-
-          {form.splitType === "equal" && (
-            <div>
-              <label className="mb-2 block text-sm font-medium text-slate-700">実際に支払った金額</label>
-              <input
-                value={form.totalAmount}
-                onChange={(e) => setForm((prev) => ({ ...prev, totalAmount: e.target.value }))}
-                inputMode="decimal"
-                placeholder="例: 8400"
-                className="w-full rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm outline-none"
-              />
-            </div>
-          )}
 
           {form.splitType === "custom" && (
             <div>
-              <div className="mb-2 block text-sm font-medium text-slate-700">対象者ごとの金額</div>
+              <div className="mb-2 text-sm font-medium text-slate-700">個別負担額</div>
               <div className="space-y-2">
-                {activeParticipants.map((member) => (
-                  <div key={member} className="flex items-center gap-3 rounded-2xl bg-slate-50 px-4 py-3">
-                    <div className="min-w-20 text-sm font-medium text-slate-800">{member}</div>
+                {form.participants.map((member) => (
+                  <div key={member} className="flex items-center gap-3">
+                    <div className="w-20 text-sm font-medium text-slate-700">{member}</div>
                     <input
-                      value={form.customShares[member] ?? ""}
+                      type="number"
+                      value={form.shares[member] ?? ""}
                       onChange={(e) =>
                         setForm((prev) => ({
                           ...prev,
-                          customShares: {
-                            ...prev.customShares,
-                            [member]: e.target.value,
+                          shares: {
+                            ...prev.shares,
+                            [member]: Number(e.target.value || 0),
                           },
                         }))
                       }
-                      inputMode="decimal"
-                      placeholder="金額"
-                      className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm outline-none"
+                      className="flex-1 rounded-2xl border border-slate-300 px-4 py-3"
                     />
+                    <div className="text-sm text-slate-500">円</div>
                   </div>
                 ))}
               </div>
-              <div className="mt-2 text-sm font-medium text-slate-700">
-                自動計算合計: {customShareTotal.toLocaleString()}円
+              <div className="mt-2 text-sm text-slate-600">
+                合計: {customShareTotal}円 / 入力合計: {form.totalAmount}円
               </div>
             </div>
           )}
 
+          {form.splitType === "equal" && (
+            <div className="rounded-2xl bg-slate-50 p-4 text-sm text-slate-700">
+              {form.participants.length === 0 ? (
+                <div>参加者を選択してください。</div>
+              ) : (
+                <div className="space-y-1">
+                  {Object.entries(computedEqualShares).map(([name, amount]) => (
+                    <div key={name} className="flex justify-between">
+                      <span>{name}</span>
+                      <span>{amount}円</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {message && <div className="text-sm font-medium text-emerald-700">{message}</div>}
+          {errorMessage && <div className="text-sm font-medium text-rose-700">{errorMessage}</div>}
+
           <div className="grid grid-cols-2 gap-2">
             <button
-              onClick={save}
-              className="rounded-2xl bg-lime-600 px-4 py-3 text-sm font-semibold text-white transition hover:bg-lime-700"
+              type="button"
+              onClick={() => void save()}
+              className="rounded-2xl bg-lime-500 px-4 py-3 font-semibold text-white"
             >
-              {editingRecordId ? "編集を保存" : "記録を保存"}
+              {editingId ? "更新する" : "保存する"}
             </button>
             <button
-              onClick={reset}
-              className="rounded-2xl bg-white px-4 py-3 text-sm font-semibold text-slate-900 ring-1 ring-slate-200 transition hover:bg-slate-50"
+              type="button"
+              onClick={resetForm}
+              className="rounded-2xl bg-slate-100 px-4 py-3 font-semibold text-slate-700"
             >
-              入力をリセット
+              入力を戻す
             </button>
           </div>
         </div>
-      </div>
-    </section>
-  );
-}
+      </section>
 
-export function AdminEnterContent({
-  onSuccess,
-}: {
-  onSuccess: () => void;
-}) {
-  const [password, setPassword] = useState("");
-
-  const handleEnter = () => {
-    if (password === ADMIN_PASSWORD) {
-      onSuccess();
-      alert("管理画面を開けます。");
-      return;
-    }
-    alert("パスワードが違います。");
-  };
-
-  return (
-    <section className="space-y-4">
-      <div className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
-        <h2 className="text-lg font-semibold text-slate-900">管理画面の確認</h2>
-        <p className="mt-2 text-sm text-slate-600">
-          管理画面を開くにはパスワードが必要です。
-        </p>
-
-        <div className="mt-4 space-y-3">
-          <input
-            type="password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            placeholder="パスワードを入力"
-            className="w-full rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm outline-none"
-          />
-          <button
-            onClick={handleEnter}
-            className="w-full rounded-2xl bg-lime-600 px-4 py-3 text-sm font-semibold text-white transition hover:bg-lime-700"
-          >
-            管理画面へ進む
-          </button>
+      <section className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
+        <div className="mb-3 text-lg font-bold text-slate-900">登録済み支払い</div>
+        <div className="space-y-3">
+          {tripRecords.map((record) => (
+            <div key={record.id} className="rounded-2xl border border-slate-200 p-4">
+              <div className="font-semibold text-slate-900">{record.title}</div>
+              <div className="mt-1 text-sm text-slate-600">
+                {record.totalAmount}円 / 支払者: {record.paidBy}
+              </div>
+              <div className="mt-1 text-sm text-slate-600">作成日時: {record.createdAt}</div>
+              <div className="mt-3 flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => startEdit(record)}
+                  className="rounded-xl bg-slate-900 px-3 py-2 text-sm font-medium text-white"
+                >
+                  編集
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void deleteRecordWithPassword(record.id)}
+                  className="rounded-xl bg-rose-100 px-3 py-2 text-sm font-medium text-rose-700"
+                >
+                  削除
+                </button>
+              </div>
+            </div>
+          ))}
         </div>
-      </div>
-    </section>
+      </section>
+    </div>
   );
 }
 
 export function AdminPageContent({
   data,
   setData,
-  selectedTrip,
+  selectedTripId,
   setSelectedTripId,
-}: {
-  data: AppData;
-  setData: React.Dispatch<React.SetStateAction<AppData>>;
-  selectedTrip: Trip;
-  setSelectedTripId: (tripId: string) => void;
-}) {
-  const [newPersonName, setNewPersonName] = useState("");
+}: AdminPageContentProps) {
+  const [isAuthed, setIsAuthed] = useState(false);
+  const [newPerson, setNewPerson] = useState("");
   const [newTripName, setNewTripName] = useState("");
-  const [newTripStart, setNewTripStart] = useState("");
-  const [newTripEnd, setNewTripEnd] = useState("");
+  const [newTripStartDate, setNewTripStartDate] = useState("");
+  const [newTripEndDate, setNewTripEndDate] = useState("");
+  const [tripBasicForm, setTripBasicForm] = useState<TripBasicForm>({ name: "", startDate: "", endDate: "" });
+  const [basicSaving, setBasicSaving] = useState(false);
+  const [message, setMessage] = useState("");
+  const [errorMessage, setErrorMessage] = useState("");
 
-  const addPerson = () => {
-    const name = newPersonName.trim();
-    if (!name) return;
+  const selectedTrip = data.trips.find((trip) => trip.id === selectedTripId);
+
+  useEffect(() => {
+    setTripBasicForm(makeTripBasicForm(selectedTrip));
+  }, [selectedTrip]);
+
+  const authenticate = () => {
+  const password = window.prompt("管理者パスワードを入力してください");
+  if (password === ADMIN_PASSWORD) {
+    setIsAuthed(true);
+    return;
+  }
+  window.alert("パスワードが違います。");
+};
+
+  const applyState = (updater: (prev: AppData) => AppData) => {
+    setData((prev) => normalizeAppDataShape(updater(prev)));
+  };
+
+  const addPerson = async () => {
+    setMessage("");
+    setErrorMessage("");
+
+    const name = newPerson.trim();
+    if (!name) {
+      setErrorMessage("名前を入力してください。");
+      return;
+    }
     if (data.people.includes(name)) {
-      alert("その名前はすでに存在します。");
+      setErrorMessage("その名前はすでに存在します。");
       return;
     }
-    setData((prev) => ({
-      ...prev,
-      people: [...prev.people, name],
-    }));
-    setNewPersonName("");
+
+    try {
+      if (supabase) {
+        const { error } = await supabase.from("people").insert({ name });
+        if (error) throw error;
+      }
+
+      applyState((prev) => ({
+        ...prev,
+        people: [...prev.people, name],
+      }));
+
+      setNewPerson("");
+      setMessage("メンバーを追加しました。");
+    } catch (error) {
+      const detail = getErrorDetail(error);
+      console.error("メンバー追加エラー:", error);
+      setErrorMessage(`メンバー追加に失敗しました。詳細: ${detail}`);
+    }
   };
 
-  const addTrip = () => {
-    const name = newTripName.trim();
-    if (!name || !newTripStart || !newTripEnd) {
-      alert("旅行名・開始日・終了日を入力してください。");
-      return;
+  const addTrip = async () => {
+  setMessage("");
+  setErrorMessage("");
+
+  if (!newTripName.trim()) {
+    setErrorMessage("旅行名を入力してください。");
+    return;
+  }
+
+  if (!newTripStartDate) {
+    setErrorMessage("開始日を入力してください。");
+    return;
+  }
+
+  if (!newTripEndDate) {
+    setErrorMessage("終了日を入力してください。");
+    return;
+  }
+
+  const newTrip: Trip = {
+    id: crypto.randomUUID(),
+    name: newTripName.trim(),
+    startDate: newTripStartDate,
+    endDate: newTripEndDate,
+    planners: [],
+    members: [],
+    priorities: [],
+    status: "進行中",
+  };
+
+  try {
+    if (supabase) {
+      const { error } = await supabase.from("trips").insert({
+        id: newTrip.id,
+        name: newTrip.name,
+        start_date: newTrip.startDate,
+        end_date: newTrip.endDate,
+        planners: newTrip.planners,
+        members: newTrip.members,
+        priorities: newTrip.priorities,
+        status: newTrip.status,
+      });
+      if (error) throw error;
     }
-    const id = `trip-${Date.now()}`;
-    const trip: Trip = {
-      id,
-      name,
-      startDate: newTripStart,
-      endDate: newTripEnd,
-      planners: [],
-      members: [],
-      priorities: [],
-      status: "進行中",
-    };
-    setData((prev) => ({
+
+    applyState((prev) => ({
       ...prev,
-      trips: [trip, ...prev.trips],
+      trips: [newTrip, ...prev.trips],
     }));
-    setSelectedTripId(id);
+
+    setSelectedTripId(newTrip.id);
     setNewTripName("");
-    setNewTripStart("");
-    setNewTripEnd("");
+    setNewTripStartDate("");
+    setNewTripEndDate("");
+    setMessage("旅行を追加しました。");
+    } catch (error) {
+    const detail = getErrorDetail(error);
+    console.error("旅行追加エラー:", error);
+    setErrorMessage(`旅行追加に失敗しました。詳細: ${detail}`);
+  }
+};
+
+  const updateTrip = async (nextTrip: Trip) => {
+    setMessage("");
+    setErrorMessage("");
+
+    const normalizedTrip = normalizeAppDataShape({
+      people: data.people,
+      trips: [nextTrip],
+      records: [],
+    }).trips[0];
+
+    try {
+      if (supabase) {
+        const { error } = await supabase
+          .from("trips")
+          .update({
+            name: normalizedTrip.name,
+            start_date: normalizedTrip.startDate || null,
+            end_date: normalizedTrip.endDate || null,
+            planners: normalizedTrip.planners,
+            members: normalizedTrip.members,
+            priorities: normalizedTrip.priorities,
+            status: normalizedTrip.status,
+          })
+          .eq("id", normalizedTrip.id);
+
+        if (error) throw error;
+      }
+
+      applyState((prev) => ({
+        ...prev,
+        trips: replaceTrip(prev.trips, normalizedTrip),
+      }));
+
+      setMessage("旅行情報を更新しました。");
+      } catch (error) {
+      const detail = getErrorDetail(error);
+      console.error("旅行情報更新エラー:", error);
+      setErrorMessage(`旅行情報の更新に失敗しました。詳細: ${detail}`);
+  }
   };
 
-  const updateTrip = (updater: (trip: Trip) => Trip) => {
-    setData((prev) => ({
-      ...prev,
-      trips: prev.trips.map((trip) => (trip.id === selectedTrip.id ? updater(trip) : trip)),
-    }));
+  const saveTripBasicInfo = async () => {
+    if (!selectedTrip) return;
+
+    setBasicSaving(true);
+    setMessage("");
+    setErrorMessage("");
+
+    try {
+      await updateTrip({
+        ...selectedTrip,
+        name: tripBasicForm.name.trim() || selectedTrip.name,
+        startDate: tripBasicForm.startDate,
+        endDate: tripBasicForm.endDate,
+      });
+    } finally {
+      setBasicSaving(false);
+    }
   };
 
-  const toggleTripMember = (name: string) => {
-    updateTrip((trip) => {
-      const has = trip.members.includes(name);
-      const nextMembers = has ? trip.members.filter((item) => item !== name) : [...trip.members, name];
-      const nextPlanners = trip.planners.filter((item) => nextMembers.includes(item));
-      const nextPriorities = [
-        ...trip.priorities.filter((item) => nextMembers.includes(item)),
-        ...nextMembers.filter((item) => !trip.priorities.includes(item)),
-      ];
-      return {
-        ...trip,
-        members: nextMembers,
-        planners: nextPlanners,
-        priorities: nextPriorities,
-      };
+  const resetTripBasicInfo = () => {
+    setTripBasicForm(makeTripBasicForm(selectedTrip));
+  };
+
+  const toggleTripMember = async (member: string) => {
+    if (!selectedTrip) return;
+
+    const exists = selectedTrip.members.includes(member);
+    const nextMembers = exists
+      ? selectedTrip.members.filter((name) => name !== member)
+      : [...selectedTrip.members, member];
+
+    const nextTrip: Trip = {
+      ...selectedTrip,
+      members: nextMembers,
+      planners: selectedTrip.planners.filter((name) => nextMembers.includes(name)),
+      priorities: [
+        ...selectedTrip.priorities.filter((name) => nextMembers.includes(name)),
+        ...nextMembers.filter((name) => !selectedTrip.priorities.includes(name)),
+      ],
+    };
+
+    await updateTrip(nextTrip);
+  };
+
+  const togglePlanner = async (member: string) => {
+    if (!selectedTrip || !selectedTrip.members.includes(member)) return;
+
+    const exists = selectedTrip.planners.includes(member);
+    const nextTrip: Trip = {
+      ...selectedTrip,
+      planners: exists
+        ? selectedTrip.planners.filter((name) => name !== member)
+        : [...selectedTrip.planners, member],
+    };
+
+    await updateTrip(nextTrip);
+  };
+
+  const movePriority = async (member: string, direction: "up" | "down") => {
+    if (!selectedTrip) return;
+
+    const list = [...selectedTrip.priorities];
+    const index = list.indexOf(member);
+    if (index === -1) return;
+
+    const swapIndex = direction === "up" ? index - 1 : index + 1;
+    if (swapIndex < 0 || swapIndex >= list.length) return;
+
+    [list[index], list[swapIndex]] = [list[swapIndex], list[index]];
+
+    await updateTrip({
+      ...selectedTrip,
+      priorities: list,
     });
   };
 
-  const togglePlanner = (name: string) => {
-    updateTrip((trip) => {
-      if (!trip.members.includes(name)) return trip;
-      const has = trip.planners.includes(name);
-      return {
-        ...trip,
-        planners: has ? trip.planners.filter((item) => item !== name) : [...trip.planners, name],
-      };
+  const updateTripStatus = async (status: TripStatus) => {
+    if (!selectedTrip) return;
+    await updateTrip({
+      ...selectedTrip,
+      status,
     });
   };
 
-  const movePriority = (name: string, direction: "up" | "down") => {
-    updateTrip((trip) => {
-      const index = trip.priorities.indexOf(name);
-      if (index === -1) return trip;
-      const next = [...trip.priorities];
-      const swapIndex = direction === "up" ? index - 1 : index + 1;
-      if (swapIndex < 0 || swapIndex >= next.length) return trip;
-      [next[index], next[swapIndex]] = [next[swapIndex], next[index]];
-      return { ...trip, priorities: next };
-    });
-  };
+  if (!isAuthed) {
+    return (
+      <div className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
+        <button
+          type="button"
+          onClick={authenticate}
+          className="w-full rounded-2xl bg-slate-900 px-4 py-4 font-semibold text-white"
+        >
+          管理画面に入る
+        </button>
+      </div>
+    );
+  }
 
   return (
-    <section className="space-y-4">
-      <div className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
-        <h2 className="text-lg font-semibold text-slate-900">旅行管理</h2>
-        <div className="mt-4 space-y-2">
+    <div className="space-y-4">
+      <section className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
+        <div className="mb-3 text-lg font-bold text-slate-900">メンバー追加</div>
+        <div className="flex gap-2">
           <input
-            value={newTripName}
-            onChange={(e) => setNewTripName(e.target.value)}
-            placeholder="新しい旅行名"
-            className="w-full rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm outline-none"
-          />
-          <div className="grid grid-cols-2 gap-2">
-            <input
-              type="date"
-              value={newTripStart}
-              onChange={(e) => setNewTripStart(e.target.value)}
-              className="w-full rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm outline-none"
-            />
-            <input
-              type="date"
-              value={newTripEnd}
-              onChange={(e) => setNewTripEnd(e.target.value)}
-              className="w-full rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm outline-none"
-            />
-          </div>
-          <button
-            onClick={addTrip}
-            className="w-full rounded-2xl bg-lime-600 px-4 py-3 text-sm font-semibold text-white transition hover:bg-lime-700"
-          >
-            ＋ 新しい旅行を作成する
-          </button>
-        </div>
-      </div>
-
-      <div className="space-y-3">
-        {data.trips.map((trip) => (
-          <div key={trip.id} className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <h3 className="text-base font-semibold text-slate-900">{trip.name}</h3>
-                <p className="mt-1 text-sm text-slate-600">
-                  {trip.startDate} 〜 {trip.endDate}
-                </p>
-              </div>
-              <span
-                className={`rounded-full px-3 py-1 text-xs font-medium ${
-                  trip.status === "進行中"
-                    ? "bg-lime-100 text-lime-800"
-                    : "bg-slate-100 text-slate-700"
-                }`}
-              >
-                {trip.status}
-              </span>
-            </div>
-
-            <div className="mt-4 space-y-2 text-sm text-slate-600">
-              <p>参加メンバー: {trip.members.join("、") || "未設定"}</p>
-              <p>計画者: {trip.planners.join("、") || "未設定"}</p>
-              <p>優先順位: {trip.priorities.join(" → ") || "未設定"}</p>
-            </div>
-
-            <div className="mt-4 grid grid-cols-2 gap-2">
-              <button
-                onClick={() => setSelectedTripId(trip.id)}
-                className="rounded-2xl bg-white px-4 py-3 text-sm font-semibold text-slate-900 ring-1 ring-slate-200 transition hover:bg-slate-50"
-              >
-                この旅行を選択
-              </button>
-              <button
-                onClick={() =>
-                  setData((prev) => ({
-                    ...prev,
-                    trips: prev.trips.map((current) =>
-                      current.id !== trip.id
-                        ? current
-                        : {
-                            ...current,
-                            status: current.status === "進行中" ? "終了" : "進行中",
-                          }
-                    ),
-                  }))
-                }
-                className="rounded-2xl bg-white px-4 py-3 text-sm font-semibold text-slate-900 ring-1 ring-slate-200 transition hover:bg-slate-50"
-              >
-                状態切替
-              </button>
-            </div>
-          </div>
-        ))}
-      </div>
-
-      <div className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
-        <h2 className="text-lg font-semibold text-slate-900">メンバー管理</h2>
-        <div className="mt-4 flex gap-2">
-          <input
-            value={newPersonName}
-            onChange={(e) => setNewPersonName(e.target.value)}
-            placeholder="新しいメンバー名"
-            className="w-full rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm outline-none"
+            value={newPerson}
+            onChange={(e) => setNewPerson(e.target.value)}
+            className="flex-1 rounded-2xl border border-slate-300 px-4 py-3"
+            placeholder="名前"
           />
           <button
-            onClick={addPerson}
-            className="rounded-2xl bg-lime-600 px-4 py-3 text-sm font-semibold text-white transition hover:bg-lime-700"
+            type="button"
+            onClick={() => void addPerson()}
+            className="rounded-2xl bg-lime-500 px-4 py-3 font-semibold text-white"
           >
             追加
           </button>
         </div>
+      </section>
 
-        <div className="mt-4 flex flex-wrap gap-2">
-          {data.people.map((person) => (
-            <span
-              key={person}
-              className="rounded-full bg-slate-100 px-3 py-2 text-xs font-medium text-slate-700"
-            >
-              {person}
-            </span>
+      <section className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
+        <div className="mb-3 text-lg font-bold text-slate-900">旅行追加</div>
+        <div className="space-y-3">
+          <input
+            value={newTripName}
+            onChange={(e) => setNewTripName(e.target.value)}
+            className="w-full rounded-2xl border border-slate-300 px-4 py-3"
+            placeholder="旅行名"
+          />
+          <input
+            type="date"
+            value={newTripStartDate}
+            onChange={(e) => setNewTripStartDate(e.target.value)}
+            className="w-full rounded-2xl border border-slate-300 px-4 py-3"
+          />
+          <input
+            type="date"
+            value={newTripEndDate}
+            onChange={(e) => setNewTripEndDate(e.target.value)}
+            className="w-full rounded-2xl border border-slate-300 px-4 py-3"
+          />
+          <button
+            type="button"
+            onClick={() => void addTrip()}
+            className="w-full rounded-2xl bg-slate-900 px-4 py-3 font-semibold text-white"
+          >
+            旅行を追加
+          </button>
+        </div>
+      </section>
+
+      <section className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
+        <div className="mb-3 text-lg font-bold text-slate-900">旅行選択</div>
+        <select
+          value={selectedTripId}
+          onChange={(e) => setSelectedTripId(e.target.value)}
+          className="w-full rounded-2xl border border-slate-300 px-4 py-3"
+        >
+          {data.trips.map((trip) => (
+            <option key={trip.id} value={trip.id}>
+              {trip.name}
+            </option>
           ))}
-        </div>
-      </div>
+        </select>
+      </section>
 
-      <div className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
-        <h2 className="text-lg font-semibold text-slate-900">選択中旅行の設定</h2>
-        <p className="mt-2 text-sm text-slate-600">現在: {selectedTrip.name}</p>
+      {selectedTrip && (
+        <>
+          <section className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
+            <div className="mb-3 text-lg font-bold text-slate-900">旅行基本情報</div>
 
-        <div className="mt-4">
-          <div className="mb-2 text-sm font-medium text-slate-700">参加メンバー</div>
-          <div className="grid grid-cols-2 gap-2">
-            {data.people.map((person) => (
-              <label
-                key={person}
-                className="flex items-center gap-2 rounded-2xl bg-slate-50 px-3 py-3 text-sm"
-              >
+            <div className="space-y-3">
+              <div>
+                <div className="mb-1 text-sm font-medium text-slate-700">旅行名</div>
                 <input
-                  type="checkbox"
-                  checked={selectedTrip.members.includes(person)}
-                  onChange={() => toggleTripMember(person)}
+                  value={tripBasicForm.name}
+                  onChange={(e) =>
+                    setTripBasicForm((prev) => ({ ...prev, name: e.target.value }))
+                  }
+                  className="w-full rounded-2xl border border-slate-300 px-4 py-3"
                 />
-                <span>{person}</span>
-              </label>
-            ))}
-          </div>
-        </div>
+              </div>
 
-        <div className="mt-5">
-          <div className="mb-2 text-sm font-medium text-slate-700">計画者</div>
-          <div className="grid grid-cols-2 gap-2">
-            {selectedTrip.members.map((person) => (
-              <label
-                key={person}
-                className="flex items-center gap-2 rounded-2xl bg-slate-50 px-3 py-3 text-sm"
-              >
+              <div>
+                <div className="mb-1 text-sm font-medium text-slate-700">開始日</div>
                 <input
-                  type="checkbox"
-                  checked={selectedTrip.planners.includes(person)}
-                  onChange={() => togglePlanner(person)}
+                  type="date"
+                  value={tripBasicForm.startDate}
+                  onChange={(e) =>
+                    setTripBasicForm((prev) => ({ ...prev, startDate: e.target.value }))
+                  }
+                  className="w-full rounded-2xl border border-slate-300 px-4 py-3"
                 />
-                <span>{person}</span>
-              </label>
-            ))}
-          </div>
-        </div>
+              </div>
 
-        <div className="mt-5">
-          <div className="mb-2 text-sm font-medium text-slate-700">優先順位</div>
-          <div className="space-y-2">
-            {selectedTrip.priorities.map((person, index) => (
-              <div
-                key={person}
-                className="flex items-center justify-between rounded-2xl bg-slate-50 px-4 py-3"
-              >
-                <div className="text-sm font-medium text-slate-800">
-                  {index + 1}. {person}
-                </div>
-                <div className="flex gap-2">
+              <div>
+                <div className="mb-1 text-sm font-medium text-slate-700">終了日</div>
+                <input
+                  type="date"
+                  value={tripBasicForm.endDate}
+                  onChange={(e) =>
+                    setTripBasicForm((prev) => ({ ...prev, endDate: e.target.value }))
+                  }
+                  className="w-full rounded-2xl border border-slate-300 px-4 py-3"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => void saveTripBasicInfo()}
+                  disabled={basicSaving}
+                  className="rounded-2xl bg-lime-500 px-4 py-3 font-semibold text-white disabled:opacity-60"
+                >
+                  {basicSaving ? "保存中..." : "基本情報を保存"}
+                </button>
+                <button
+                  type="button"
+                  onClick={resetTripBasicInfo}
+                  disabled={basicSaving}
+                  className="rounded-2xl bg-slate-100 px-4 py-3 font-semibold text-slate-700 disabled:opacity-60"
+                >
+                  リセット
+                </button>
+              </div>
+
+              <div>
+                <div className="mb-2 text-sm font-medium text-slate-700">状態</div>
+                <div className="grid grid-cols-2 gap-2">
                   <button
-                    onClick={() => movePriority(person, "up")}
-                    className="rounded-xl bg-white px-3 py-2 text-xs font-semibold text-slate-700 ring-1 ring-slate-200"
+                    type="button"
+                    onClick={() => void updateTripStatus("進行中")}
+                    className={`rounded-2xl px-4 py-3 font-medium ${
+                      selectedTrip.status === "進行中"
+                        ? "bg-emerald-500 text-white"
+                        : "bg-slate-100 text-slate-700"
+                    }`}
                   >
-                    ↑
+                    進行中
                   </button>
                   <button
-                    onClick={() => movePriority(person, "down")}
-                    className="rounded-xl bg-white px-3 py-2 text-xs font-semibold text-slate-700 ring-1 ring-slate-200"
+                    type="button"
+                    onClick={() => void updateTripStatus("終了")}
+                    className={`rounded-2xl px-4 py-3 font-medium ${
+                      selectedTrip.status === "終了"
+                        ? "bg-slate-900 text-white"
+                        : "bg-slate-100 text-slate-700"
+                    }`}
                   >
-                    ↓
+                    終了
                   </button>
                 </div>
               </div>
-            ))}
-          </div>
+            </div>
+          </section>
+
+          <section className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
+            <div className="mb-3 text-lg font-bold text-slate-900">メンバー設定</div>
+            <div className="grid grid-cols-2 gap-2">
+              {data.people.map((person) => {
+                const active = selectedTrip.members.includes(person);
+                return (
+                  <button
+                    key={person}
+                    type="button"
+                    onClick={() => void toggleTripMember(person)}
+                    className={`rounded-2xl px-4 py-3 text-sm font-medium ${
+                      active ? "bg-slate-900 text-white" : "bg-slate-100 text-slate-700"
+                    }`}
+                  >
+                    {person}
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
+          <section className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
+            <div className="mb-3 text-lg font-bold text-slate-900">計画者設定</div>
+            <div className="grid grid-cols-2 gap-2">
+              {selectedTrip.members.map((member) => {
+                const active = selectedTrip.planners.includes(member);
+                return (
+                  <button
+                    key={member}
+                    type="button"
+                    onClick={() => void togglePlanner(member)}
+                    className={`rounded-2xl px-4 py-3 text-sm font-medium ${
+                      active ? "bg-lime-500 text-white" : "bg-slate-100 text-slate-700"
+                    }`}
+                  >
+                    {member}
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
+          <section className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
+            <div className="mb-3 text-lg font-bold text-slate-900">優先順位</div>
+            <div className="space-y-2">
+              {selectedTrip.priorities.map((member, index) => (
+                <div
+                  key={member}
+                  className="flex items-center justify-between rounded-2xl bg-slate-50 px-4 py-3"
+                >
+                  <div className="font-medium text-slate-900">
+                    {index + 1}. {member}
+                  </div>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void movePriority(member, "up")}
+                      className="rounded-xl bg-white px-3 py-2 text-sm ring-1 ring-slate-200"
+                    >
+                      ↑
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void movePriority(member, "down")}
+                      className="rounded-xl bg-white px-3 py-2 text-sm ring-1 ring-slate-200"
+                    >
+                      ↓
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+        </>
+      )}
+
+      {message && (
+        <div className="rounded-2xl bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-700">
+          {message}
         </div>
-      </div>
-    </section>
+      )}
+      {errorMessage && (
+        <div className="rounded-2xl bg-rose-50 px-4 py-3 text-sm font-medium text-rose-700">
+          {errorMessage}
+        </div>
+      )}
+    </div>
   );
-}
-
-export function exportSplitCsvFiles({
-  data,
-  trip,
-  balances,
-  transfers,
-}: {
-  data: AppData;
-  trip: Trip;
-  balances: BalanceRow[];
-  transfers: TransferRow[];
-}) {
-  const tripRecords = data.records.filter((record) => record.tripId === trip.id);
-
-  const tripsCsv = [
-    ["id", "旅行名", "開始日", "終了日", "計画者", "参加メンバー", "優先順位", "状態"]
-      .map(csvEscape)
-      .join(","),
-    ...data.trips.map((item) =>
-      [
-        item.id,
-        item.name,
-        item.startDate,
-        item.endDate,
-        item.planners.join(" / "),
-        item.members.join(" / "),
-        item.priorities.join(" / "),
-        item.status,
-      ]
-        .map(csvEscape)
-        .join(",")
-    ),
-  ].join("\n");
-
-  const recordsCsv = [
-    ["id", "tripId", "入力者", "支払者", "内容", "割り勘種別", "対象者", "合計金額", "作成日時"]
-      .map(csvEscape)
-      .join(","),
-    ...tripRecords.map((record) =>
-      [
-        record.id,
-        record.tripId,
-        record.inputBy,
-        record.paidBy,
-        record.title,
-        record.splitType,
-        record.participants.join(" / "),
-        record.totalAmount,
-        record.createdAt,
-      ]
-        .map(csvEscape)
-        .join(",")
-    ),
-  ].join("\n");
-
-  const sharesCsv = [
-    ["recordId", "tripId", "対象者", "負担額"].map(csvEscape).join(","),
-    ...tripRecords.flatMap((record) =>
-      Object.entries(record.shares).map(([name, amount]) =>
-        [record.id, record.tripId, name, amount].map(csvEscape).join(",")
-      )
-    ),
-  ].join("\n");
-
-  const balancesCsv = [
-    ["名前", "厳密差額", "最終差額(円)"].map(csvEscape).join(","),
-    ...balances.map((row) => [row.name, row.exact, row.rounded].map(csvEscape).join(",")),
-  ].join("\n");
-
-  const transfersCsv = [
-    ["送金者", "受取者", "金額"].map(csvEscape).join(","),
-    ...transfers.map((row) => [row.from, row.to, row.amount].map(csvEscape).join(",")),
-  ].join("\n");
-
-  downloadTextFile(`trips-${trip.id}.csv`, tripsCsv);
-  downloadTextFile(`records-${trip.id}.csv`, recordsCsv);
-  downloadTextFile(`shares-${trip.id}.csv`, sharesCsv);
-  downloadTextFile(`balances-${trip.id}.csv`, balancesCsv);
-  downloadTextFile(`transfers-${trip.id}.csv`, transfersCsv);
-}
-
-export function deleteRecordWithPassword({
-  recordId,
-  setData,
-}: {
-  recordId: string;
-  setData: React.Dispatch<React.SetStateAction<AppData>>;
-}) {
-  const password = prompt("削除用パスワードを入力してください。");
-  if (password !== DELETE_PASSWORD) {
-    alert("パスワードが違います。");
-    return;
-  }
-
-  if (!confirm("この履歴を削除しますか？")) return;
-
-  setData((prev) => ({
-    ...prev,
-    records: prev.records.filter((item) => item.id !== recordId),
-  }));
 }

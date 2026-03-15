@@ -63,18 +63,15 @@ export function computeBalances(trip: Trip, records: ExpenseRecord[]): BalanceRo
     rounded: 0,
   }));
 
-  // まず通常の四捨五入で整数化
   const roundedMap = new Map<string, number>();
   for (const row of exactRows) {
     roundedMap.set(row.name, Math.round(row.exact));
   }
 
-  // 合計が0になるように調整
   let roundedSum = Array.from(roundedMap.values()).reduce((a, b) => a + b, 0);
 
   if (roundedSum !== 0) {
     if (roundedSum > 0) {
-      // 合計がプラスなら、誰かのroundedを1減らす必要がある
       const candidates = exactRows
         .map((row) => ({
           name: row.name,
@@ -84,7 +81,6 @@ export function computeBalances(trip: Trip, records: ExpenseRecord[]): BalanceRo
           plannerPriority: plannerRank(trip, row.name),
         }))
         .sort((a, b) => {
-          // 「減らしても影響が小さい人」から調整
           if (a.isPlanner !== b.isPlanner) return a.isPlanner ? 1 : -1;
           if (a.plannerPriority !== b.plannerPriority) return b.plannerPriority - a.plannerPriority;
           if (a.priority !== b.priority) return b.priority - a.priority;
@@ -100,7 +96,6 @@ export function computeBalances(trip: Trip, records: ExpenseRecord[]): BalanceRo
         index += 1;
       }
     } else {
-      // 合計がマイナスなら、誰かのroundedを1増やす必要がある
       const candidates = exactRows
         .map((row) => ({
           name: row.name,
@@ -110,7 +105,6 @@ export function computeBalances(trip: Trip, records: ExpenseRecord[]): BalanceRo
           plannerPriority: plannerRank(trip, row.name),
         }))
         .sort((a, b) => {
-          // 「増やしても影響が小さい人」から調整
           if (a.isPlanner !== b.isPlanner) return a.isPlanner ? -1 : 1;
           if (a.plannerPriority !== b.plannerPriority) return a.plannerPriority - b.plannerPriority;
           if (a.priority !== b.priority) return a.priority - b.priority;

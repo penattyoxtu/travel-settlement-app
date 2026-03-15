@@ -51,7 +51,7 @@ export default function AppShell({
         {children}
 
         <footer className="mt-auto pt-8 text-center text-xs text-slate-500">
-          localStorage に自動保存されます
+          共有データベースに保存されます
         </footer>
       </div>
     </main>

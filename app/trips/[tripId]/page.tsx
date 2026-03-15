@@ -1,53 +1,33 @@
 "use client";
 
+import { useEffect } from "react";
+import { useParams, useRouter } from "next/navigation";
 import AppShell from "../../../components/AppShell";
-import {
-  TripDetailContent,
-  deleteRecordWithPassword,
-  exportSplitCsvFiles,
-  useAppData,
-} from "../../../components/ClientApp";
+import { useAppData } from "../../../components/ClientApp";
 
-export default function TripDetailPage({
-  params,
-}: {
-  params: { tripId: string };
-}) {
-  const { data, setData, selectedTrip, setSelectedTripId, tripRecords, balances, transfers } =
-    useAppData();
+export default function TripDetailPage() {
+  const params = useParams<{ tripId: string }>();
+  const router = useRouter();
+  const { setSelectedTripId } = useAppData();
 
-  const trip = data.trips.find((item) => item.id === params.tripId) ?? selectedTrip;
+  const tripId =
+    typeof params?.tripId === "string" ? params.tripId : "";
 
-  if (!trip) {
-    return (
-      <AppShell title="旅行詳細" backHref="/" backLabel="トップに戻る">
-        <div className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
-          旅行が見つかりません。
-        </div>
-      </AppShell>
-    );
-  }
+  useEffect(() => {
+    if (!tripId) {
+      router.replace("/");
+      return;
+    }
 
-  if (selectedTrip?.id !== trip.id) {
-    setSelectedTripId(trip.id);
-  }
+    setSelectedTripId(tripId);
+    router.replace("/settlement");
+  }, [tripId, router, setSelectedTripId]);
 
   return (
-    <AppShell
-      title="現在の清算"
-      selectedTripName={trip.name}
-      selectedTripPeriod={`${trip.startDate} 〜 ${trip.endDate}`}
-      backHref="/"
-      backLabel="トップに戻る"
-    >
-      <TripDetailContent
-        trip={trip}
-        records={tripRecords}
-        balances={balances}
-        transfers={transfers}
-        onExportSplitCsv={() => exportSplitCsvFiles({ data, trip, balances, transfers })}
-        onDeleteRecord={(recordId) => deleteRecordWithPassword({ recordId, setData })}
-      />
+    <AppShell title="旅行データを読み込み中">
+      <div className="rounded-2xl bg-white p-6 shadow-sm ring-1 ring-slate-200">
+        <p className="text-sm text-slate-600">旅行を選択して清算画面へ移動しています...</p>
+      </div>
     </AppShell>
   );
 }

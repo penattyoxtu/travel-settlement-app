@@ -1,48 +1,33 @@
 "use client";
 
-import { useParams } from "next/navigation";
+import { useEffect } from "react";
+import { useParams, useRouter } from "next/navigation";
 import AppShell from "../../../../../components/AppShell";
-import { PersonDetailContent, useAppData } from "../../../../../components/ClientApp";
+import { useAppData } from "../../../../../components/ClientApp";
 
 export default function PersonDetailPage() {
   const params = useParams<{ tripId: string; personName: string }>();
-  const { data, selectedTrip, setSelectedTripId, tripRecords, balances } = useAppData();
+  const router = useRouter();
+  const { setSelectedTripId } = useAppData();
 
-  const tripId = params?.tripId;
-  const rawPersonName = params?.personName;
-  const decodedPersonName = rawPersonName ? decodeURIComponent(rawPersonName) : "";
+  const tripId =
+    typeof params?.tripId === "string" ? params.tripId : "";
 
-  const trip = data.trips.find((item) => item.id === tripId) ?? selectedTrip;
+  useEffect(() => {
+    if (!tripId) {
+      router.replace("/");
+      return;
+    }
 
-  if (!trip) {
-    return (
-      <AppShell title="個人詳細" backHref="/" backLabel="トップに戻る">
-        <div className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
-          旅行が見つかりません。
-        </div>
-      </AppShell>
-    );
-  }
-
-  if (selectedTrip?.id !== trip.id) {
-    setSelectedTripId(trip.id);
-  }
-
-  const balance = balances.find((row) => row.name === decodedPersonName);
+    setSelectedTripId(tripId);
+    router.replace("/settlement");
+  }, [tripId, router, setSelectedTripId]);
 
   return (
-    <AppShell
-      title="個人詳細"
-      selectedTripName={trip.name}
-      selectedTripPeriod={`${trip.startDate} 〜 ${trip.endDate}`}
-      backHref={`/trips/${trip.id}`}
-      backLabel="旅行詳細へ戻る"
-    >
-      <PersonDetailContent
-        personName={decodedPersonName}
-        balance={balance}
-        records={tripRecords}
-      />
+    <AppShell title="清算画面へ移動中">
+      <div className="rounded-2xl bg-white p-6 shadow-sm ring-1 ring-slate-200">
+        <p className="text-sm text-slate-600">選択中の旅行を読み込んでいます...</p>
+      </div>
     </AppShell>
   );
 }
